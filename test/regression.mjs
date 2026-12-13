@@ -5,6 +5,8 @@ import path from 'node:path';
 import { TextDecoder } from 'node:util';
 import zlib from 'node:zlib';
 import qr8BitByte from '../src/core/qr-8bit-byte.js';
+import QRRSBlock from '../src/core/qr-rs-block.js';
+import { QRErrorCorrectLevel } from '../src/core/constants.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..');
@@ -222,6 +224,77 @@ for (const [label, input, expectBom, expectedText] of utf8Cases) {
     );
   } else {
     console.log(`PASS  UTF-8 ${label}  (${actualBuf.toString('hex')})`);
+  }
+}
+
+// 1. 全量校验 1–40 版本 RS 块总码字在 L/M/Q/H 下一致（覆盖 Version 15-H 修复）
+const ecLevels = [
+  QRErrorCorrectLevel.L,
+  QRErrorCorrectLevel.M,
+  QRErrorCorrectLevel.Q,
+  QRErrorCorrectLevel.H
+];
+let rsTableOk = true;
+for (let v = 1; v <= 40; v += 1) {
+  const totals = ecLevels.map((lv) =>
+    QRRSBlock.getRSBlocks(v, lv).reduce((sum, b) => sum + b.totalCount, 0)
+  );
+  if (new Set(totals).size !== 1) {
+    failed += 1;
+    rsTableOk = false;
+    console.log(`FAIL  RS_BLOCK_TABLE v${v} 总码字不一致: ${totals.join(',')}`);
+  }
+}
+if (rsTableOk) {
+  console.log('PASS  RS_BLOCK_TABLE  1–40 版本 L/M/Q/H 总码字全部一致（含 v15-H）');
+}
+
+// 2. typeNumber 边界输入（小数 / 字符串 / 字母 / 越界）
+for (const [label, text, opts] of [
+  ['typeNumber=3.5', 'hello', { typeNumber: 3.5, size: 200 }],
+  ['typeNumber="4" 自动升级', 'A'.repeat(100), { typeNumber: '4', size: 300 }],
+  ['typeNumber="abc"', 'hello', { typeNumber: 'abc', size: 200 }],
+  ['typeNumber=-2', 'hello', { typeNumber: -2, size: 200 }],
+  ['typeNumber=99', 'hello', { typeNumber: 99, size: 200 }],
+  ['large size (>65536B 临时缓冲)', 'hello', { size: 1000 }]
+]) {
+  try {
+    const out = modern.drawImg(text, opts);
+    const v = validatePng(out);
+    if (!v.ok) {
+      failed += 1;
+      console.log(`FAIL  ${label}  ${v.reason}`);
+    } else {
+      console.log(`PASS  ${label}  (PNG ${v.width}px)`);
+    }
+  } catch (e) {
+    failed += 1;
+    console.log(`FAIL  ${label}  意外抛错: ${e.message}`);
+  }
+}
+
+// 3. text 空值与非字符串错误区分
+for (const [label, args, ExpectedErr, expectedMsg] of [
+  ['empty string', [''], Error, 'Missing text to encode'],
+  ['null text', [null], Error, 'Missing text to encode'],
+  ['empty options', [{}], Error, 'Missing text to encode'],
+  ['number text', [123456], TypeError, 'Text to encode must be a string'],
+  ['options.text number', [{ text: 123456 }], TypeError, 'Text to encode must be a string'],
+  ['boolean text', [true], TypeError, 'Text to encode must be a string']
+]) {
+  let caught = null;
+  try {
+    modern.drawImg(...args);
+  } catch (e) {
+    caught = e;
+  }
+  if (!caught || !(caught instanceof ExpectedErr) || caught.message !== expectedMsg) {
+    failed += 1;
+    console.log(
+      `FAIL  invalid input ${label}  got ${caught ? `${caught.name}: ${caught.message}` : 'no error'}`
+    );
+  } else {
+    console.log(`PASS  invalid input ${label}  (${caught.name}: ${caught.message})`);
   }
 }
 

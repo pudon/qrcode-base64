@@ -16,12 +16,18 @@ const drawImg = function (text, options) {
   } else {
     options = options || {};
   }
-  // 空内容一律拦在前面，避免产出空白码或误报超长
-  if (!text) {
+  // 空内容与非字符串分别拦截，避免产出空码或误报超长
+  if (text == null || text === '') {
     throw new Error('Missing text to encode');
   }
+  if (typeof text !== 'string') {
+    throw new TypeError('Text to encode must be a string');
+  }
 
-  let typeNumber = options.typeNumber || 4;
+  let typeNumber = parseInt(options.typeNumber, 10);
+  if (!(typeNumber >= 1) || typeNumber > 40) {
+    typeNumber = 4;
+  }
   const errorCorrectLevel = options.errorCorrectLevel || 'M';
   const ecLevel = QRErrorCorrectLevel[errorCorrectLevel];
   if (ecLevel === undefined) {

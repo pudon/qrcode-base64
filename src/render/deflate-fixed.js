@@ -106,14 +106,21 @@ function getDistCode(distance) {
   return lo;
 }
 
-// 复用模块级哈希表缓冲（同步单线程调用）
+// 复用模块级哈希表缓冲（同步单线程调用）；超大尺寸临时分配以免常驻内存
+const MAX_CACHED_PREV = 65536;
 const head = new Int32Array(HASH_SIZE);
-let prev = new Int32Array(0);
+let cachedPrev = new Int32Array(0);
 
 export default function deflateFixed(data) {
   const len = data.length;
   head.fill(-1);
-  if (prev.length < len) {
+  let prev;
+  if (len <= MAX_CACHED_PREV) {
+    if (cachedPrev.length < len) {
+      cachedPrev = new Int32Array(len);
+    }
+    prev = cachedPrev;
+  } else {
     prev = new Int32Array(len);
   }
 
