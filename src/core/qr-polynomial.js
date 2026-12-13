@@ -1,66 +1,59 @@
 import QRMath from './qr-math.js';
 
-// Reed-Solomon 多项式
-function qrPolynomial(num, shift) {
-  if (typeof num.length == 'undefined') {
-    throw new Error(num.length + '/' + shift);
+const { EXP_TABLE, LOG_TABLE } = QRMath;
+const GENERATOR_LOG_CACHE = Object.create(null);
+
+// 获取长度为 ecCount 的 RS 生成多项式系数对数表（跳过首项 1），按 ecCount 缓存
+function getGeneratorLogPoly(ecCount) {
+  let logGen = GENERATOR_LOG_CACHE[ecCount];
+  if (logGen) {
+    return logGen;
   }
 
-  var _num = (function () {
-    var offset = 0;
-    while (offset < num.length && num[offset] == 0) {
-      offset += 1;
-    }
-    var _num = new Array(num.length - offset + shift);
-    for (var i = 0; i < num.length - offset; i += 1) {
-      _num[i] = num[i + offset];
-    }
-    return _num;
-  })();
+  const poly = new Uint8Array(ecCount + 1);
+  poly[0] = 1;
 
-  var _this = {};
-
-  _this.getAt = function (index) {
-    return _num[index];
-  };
-
-  _this.getLength = function () {
-    return _num.length;
-  };
-
-  _this.multiply = function (e) {
-    var num = new Array(_this.getLength() + e.getLength() - 1);
-
-    for (var i = 0; i < _this.getLength(); i += 1) {
-      for (var j = 0; j < e.getLength(); j += 1) {
-        num[i + j] ^= QRMath.gexp(QRMath.glog(_this.getAt(i)) + QRMath.glog(e.getAt(j)));
+  for (let i = 0; i < ecCount; i += 1) {
+    for (let j = i + 1; j > 0; j -= 1) {
+      const prev = poly[j - 1];
+      if (prev !== 0) {
+        poly[j] ^= EXP_TABLE[LOG_TABLE[prev] + i];
       }
     }
+  }
 
-    return qrPolynomial(num, 0);
-  };
+  logGen = new Uint8Array(ecCount);
+  for (let j = 0; j < ecCount; j += 1) {
+    // 255 表示系数为 0（合法对数值为 0..254）
+    logGen[j] = poly[j + 1] === 0 ? 255 : LOG_TABLE[poly[j + 1]];
+  }
 
-  _this.mod = function (e) {
-    if (_this.getLength() - e.getLength() < 0) {
-      return _this;
-    }
-
-    var ratio = QRMath.glog(_this.getAt(0)) - QRMath.glog(e.getAt(0));
-
-    var num = new Array(_this.getLength());
-    for (var i = 0; i < _this.getLength(); i += 1) {
-      num[i] = _this.getAt(i);
-    }
-
-    for (var i = 0; i < e.getLength(); i += 1) {
-      num[i] ^= QRMath.gexp(QRMath.glog(e.getAt(i)) + ratio);
-    }
-
-    // recursive call
-    return qrPolynomial(num, 0).mod(e);
-  };
-
-  return _this;
+  GENERATOR_LOG_CACHE[ecCount] = logGen;
+  return logGen;
 }
 
-export default qrPolynomial;
+// 原地计算 Reed-Solomon 纠错码（长度 ecCount），零递归与中间对象分配
+export function computeRSRemainder(data, offset, dataCount, ecCount) {
+  const logGen = getGeneratorLogPoly(ecCount);
+  const rem = new Uint8Array(ecCount);
+
+  for (let i = 0; i < dataCount; i += 1) {
+    const factor = data[offset + i] ^ rem[0];
+    for (let j = 0; j < ecCount - 1; j += 1) {
+      rem[j] = rem[j + 1];
+    }
+    rem[ecCount - 1] = 0;
+
+    if (factor !== 0) {
+      const logFactor = LOG_TABLE[factor];
+      for (let j = 0; j < ecCount; j += 1) {
+        const lg = logGen[j];
+        if (lg !== 255) {
+          rem[j] ^= EXP_TABLE[lg + logFactor];
+        }
+      }
+    }
+  }
+
+  return rem;
+}

@@ -190,6 +190,18 @@ var QRRSBlock = (function () {
     }
   };
 
+  _this.getTotalDataCount = function (typeNumber, errorCorrectLevel) {
+    var rsBlock = getRsBlockTable(typeNumber, errorCorrectLevel);
+    if (typeof rsBlock == 'undefined') {
+      return -1;
+    }
+    var total = 0;
+    for (var i = 0; i < rsBlock.length; i += 3) {
+      total += rsBlock[i] * rsBlock[i + 2];
+    }
+    return total;
+  };
+
   _this.getRSBlocks = function (typeNumber, errorCorrectLevel) {
     var rsBlock = getRsBlockTable(typeNumber, errorCorrectLevel);
 

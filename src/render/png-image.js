@@ -1,13 +1,57 @@
-import byteArrayOutputStream from '../io/byte-array-output-stream.js';
 import deflateFixed from './deflate-fixed.js';
 
 // PNG 输出：1bit 索引色 + PLTE 调色板，DEFLATE 用 fixed-Huffman，零依赖
 // 像素值 0 = 前景（码点），1 = 背景，对应 PLTE 索引 0 / 1
 
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+// 模块级 CRC-32 查表（多项式 0xEDB88320），只初始化一次
+const CRC_TABLE = new Uint32Array(256);
+for (let n = 0; n < 256; n += 1) {
+  let c = n;
+  for (let k = 0; k < 8; k += 1) {
+    c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  }
+  CRC_TABLE[n] = c >>> 0;
+}
+
+// 零拷贝 CRC-32：直接对 4 字节类型名 + 数据计算
+function crc32Chunk(type, data) {
+  let c = 0xffffffff;
+  for (let i = 0; i < 4; i += 1) {
+    c = CRC_TABLE[(c ^ type.charCodeAt(i)) & 0xff] ^ (c >>> 8);
+  }
+  if (data) {
+    for (let i = 0; i < data.length; i += 1) {
+      c = CRC_TABLE[(c ^ data[i]) & 0xff] ^ (c >>> 8);
+    }
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+// 批量取模 Adler-32（每 5552 字节取一次模，避免溢出同时减少 99.9% 取模运算）
+function adler32(bytes) {
+  let a = 1;
+  let b = 0;
+  let i = 0;
+  const len = bytes.length;
+  while (i < len) {
+    const end = i + 5552 < len ? i + 5552 : len;
+    while (i < end) {
+      a += bytes[i];
+      b += a;
+      i += 1;
+    }
+    a %= 65521;
+    b %= 65521;
+  }
+  return ((b << 16) | a) >>> 0;
+}
+
 // '#RRGGBB' | '#RGB' -> [r,g,b]，非法值回退 fallback
-var parseColor = function (color, fallback) {
+function parseColor(color, fallback) {
   if (typeof color === 'string') {
-    var hex = color.replace(/^#/, '');
+    const hex = color.replace(/^#/, '');
     if (/^[0-9a-fA-F]{3}$/.test(hex)) {
       return [
         parseInt(hex.charAt(0) + hex.charAt(0), 16),
@@ -24,142 +68,114 @@ var parseColor = function (color, fallback) {
     }
   }
   return fallback;
-};
+}
 
-var pngImage = function (width, height, colorDark, colorLight) {
-  // 取整：new Array 不接受小数长度
-  var _width = parseInt(width, 10);
-  var _height = parseInt(height, 10);
-  var _data = new Array(_width * _height);
-  var _dark = parseColor(colorDark, [0, 0, 0]);
-  var _light = parseColor(colorLight, [255, 255, 255]);
-  var _lightTransparent = typeof colorLight === 'string' && colorLight.toLowerCase() === 'transparent';
+function writeUInt32BE(buf, offset, v) {
+  buf[offset] = (v >>> 24) & 0xff;
+  buf[offset + 1] = (v >>> 16) & 0xff;
+  buf[offset + 2] = (v >>> 8) & 0xff;
+  buf[offset + 3] = v & 0xff;
+}
 
-  var _this = {};
+function writeChunk(buf, offset, type, data) {
+  const len = data ? data.length : 0;
+  writeUInt32BE(buf, offset, len);
+  buf[offset + 4] = type.charCodeAt(0);
+  buf[offset + 5] = type.charCodeAt(1);
+  buf[offset + 6] = type.charCodeAt(2);
+  buf[offset + 7] = type.charCodeAt(3);
+  if (data) {
+    buf.set(data, offset + 8);
+  }
+  writeUInt32BE(buf, offset + 8 + len, crc32Chunk(type, data));
+  return offset + 12 + len;
+}
 
-  _this.setPixel = function (x, y, pixel) {
-    _data[y * _width + x] = pixel;
-  };
+// 直接从扁平 QR 模块矩阵按行打包 1bit 扫描行，并按 cellsize 整行复制
+function buildQrScanlines(modules, moduleCount, cellsize) {
+  const size = moduleCount * cellsize;
+  const rowBytes = (size + 7) >>> 3;
+  const rowStride = 1 + rowBytes;
+  const raw = new Uint8Array(size * rowStride);
 
-  // CRC-32 查表（多项式 0xEDB88320）
-  var CRC_TABLE = (function () {
-    var t = new Array(256);
-    for (var n = 0; n < 256; n += 1) {
-      var c = n;
-      for (var k = 0; k < 8; k += 1) {
-        c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-      }
-      t[n] = c >>> 0;
-    }
-    return t;
-  })();
+  for (let mr = 0; mr < moduleCount; mr += 1) {
+    const modRowOff = mr * moduleCount;
+    const baseOff = mr * cellsize * rowStride;
+    const dataOff = baseOff + 1; // raw[baseOff] 保持 0（filter: None）
 
-  var crc32 = function (bytes) {
-    var c = 0xffffffff;
-    for (var i = 0; i < bytes.length; i += 1) {
-      c = CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
-    }
-    return (c ^ 0xffffffff) >>> 0;
-  };
+    // 仅填充浅色模块（索引 1）；深色模块（索引 0）利用零初始化跳过
+    for (let mc = 0; mc < moduleCount; mc += 1) {
+      if (modules[modRowOff + mc] === 0) {
+        const start = mc * cellsize;
+        const end = start + cellsize - 1;
+        const startByte = start >>> 3;
+        const endByte = end >>> 3;
+        const startMask = 0xff >>> (start & 7);
+        const endMask = (0xff << (7 - (end & 7))) & 0xff;
 
-  // Adler-32（zlib 尾校验）
-  var adler32 = function (bytes) {
-    var a = 1;
-    var b = 0;
-    for (var i = 0; i < bytes.length; i += 1) {
-      a = (a + bytes[i]) % 65521;
-      b = (b + a) % 65521;
-    }
-    return ((b << 16) | a) >>> 0;
-  };
-
-  var writeInt32BE = function (out, v) {
-    out.writeByte((v >>> 24) & 0xff);
-    out.writeByte((v >>> 16) & 0xff);
-    out.writeByte((v >>> 8) & 0xff);
-    out.writeByte(v & 0xff);
-  };
-
-  // chunk：length(4,BE) + type(4,ASCII) + data + crc32(type+data)
-  var writeChunk = function (out, type, data) {
-    writeInt32BE(out, data ? data.length : 0);
-    out.writeString(type);
-    if (data) {
-      out.writeBytes(data);
-    }
-    var typeBytes = [];
-    for (var i = 0; i < 4; i += 1) {
-      typeBytes.push(type.charCodeAt(i));
-    }
-    writeInt32BE(out, crc32(typeBytes.concat(data || [])));
-  };
-
-  // 扫描行：每行 filter(0) + ceil(width/8) 字节，MSB first
-  var getScanlines = function () {
-    var rowBytes = Math.ceil(_width / 8);
-    var raw = new Array(_height * (1 + rowBytes));
-    var p = 0;
-    for (var y = 0; y < _height; y += 1) {
-      raw[p] = 0; // filter byte: None
-      p += 1;
-      for (var i = 0; i < rowBytes; i += 1) {
-        var byte = 0;
-        for (var bit = 0; bit < 8; bit += 1) {
-          var x = i * 8 + bit;
-          var v = x < _width ? _data[y * _width + x] & 1 : 0;
-          byte |= v << (7 - bit);
+        if (startByte === endByte) {
+          raw[dataOff + startByte] |= startMask & endMask;
+        } else {
+          raw[dataOff + startByte] |= startMask;
+          for (let b = startByte + 1; b < endByte; b += 1) {
+            raw[dataOff + b] = 0xff;
+          }
+          raw[dataOff + endByte] |= endMask;
         }
-        raw[p] = byte;
-        p += 1;
       }
     }
-    return raw;
-  };
 
-  // zlib 流：78 01 + DEFLATE + adler32
-  var getZlibStream = function (raw) {
-    var out = byteArrayOutputStream();
-    out.writeByte(0x78);
-    out.writeByte(0x01);
-    out.writeBytes(deflateFixed(raw));
-    writeInt32BE(out, adler32(raw));
-    return out.toByteArray();
-  };
-
-  _this.write = function (out) {
-    // PNG 签名
-    out.writeBytes([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-
-    var ihdr = byteArrayOutputStream();
-    writeInt32BE(ihdr, _width);
-    writeInt32BE(ihdr, _height);
-    ihdr.writeByte(1); // bitDepth
-    ihdr.writeByte(3); // colorType：索引色
-    ihdr.writeByte(0); // compression
-    ihdr.writeByte(0); // filter
-    ihdr.writeByte(0); // interlace
-    writeChunk(out, 'IHDR', ihdr.toByteArray());
-
-    // 索引 0 = 前景，索引 1 = 背景
-    writeChunk(out, 'PLTE', [
-      _dark[0],
-      _dark[1],
-      _dark[2],
-      _light[0],
-      _light[1],
-      _light[2]
-    ]);
-
-    // tRNS 为索引色调色板提供透明度：码点保持不透明，背景索引透明。
-    if (_lightTransparent) {
-      writeChunk(out, 'tRNS', [255, 0]);
+    // 同一个模块行垂直重复 cellsize 次
+    const rowSlice = raw.subarray(baseOff, baseOff + rowStride);
+    for (let dy = 1; dy < cellsize; dy += 1) {
+      raw.set(rowSlice, baseOff + dy * rowStride);
     }
+  }
 
-    writeChunk(out, 'IDAT', getZlibStream(getScanlines()));
-    writeChunk(out, 'IEND', null);
-  };
+  return raw;
+}
 
-  return _this;
-};
+// 直接生成完整的 PNG 字节流 Uint8Array
+export default function encodeQrPng(modules, moduleCount, cellsize, colorDark, colorLight) {
+  const size = moduleCount * cellsize;
+  const dark = parseColor(colorDark, [0, 0, 0]);
+  const light = parseColor(colorLight, [255, 255, 255]);
+  const lightTransparent = typeof colorLight === 'string' && colorLight.toLowerCase() === 'transparent';
 
-export default pngImage;
+  const raw = buildQrScanlines(modules, moduleCount, cellsize);
+  const deflated = deflateFixed(raw);
+  const zlibData = new Uint8Array(2 + deflated.length + 4);
+  zlibData[0] = 0x78;
+  zlibData[1] = 0x01;
+  zlibData.set(deflated, 2);
+  writeUInt32BE(zlibData, 2 + deflated.length, adler32(raw));
+
+  const ihdr = new Uint8Array(13);
+  writeUInt32BE(ihdr, 0, size);
+  writeUInt32BE(ihdr, 4, size);
+  ihdr[8] = 1; // bitDepth
+  ihdr[9] = 3; // colorType：索引色
+  // ihdr[10..12] 保持 0（compression / filter / interlace）
+
+  const plte = new Uint8Array([dark[0], dark[1], dark[2], light[0], light[1], light[2]]);
+  const totalLen =
+    8 + // PNG 签名
+    (12 + 13) + // IHDR
+    (12 + 6) + // PLTE
+    (lightTransparent ? 12 + 2 : 0) + // tRNS
+    (12 + zlibData.length) + // IDAT
+    12; // IEND
+
+  const out = new Uint8Array(totalLen);
+  out.set(PNG_SIGNATURE, 0);
+  let off = 8;
+  off = writeChunk(out, off, 'IHDR', ihdr);
+  off = writeChunk(out, off, 'PLTE', plte);
+  if (lightTransparent) {
+    off = writeChunk(out, off, 'tRNS', new Uint8Array([255, 0]));
+  }
+  off = writeChunk(out, off, 'IDAT', zlibData);
+  writeChunk(out, off, 'IEND', null);
+
+  return out;
+}

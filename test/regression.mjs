@@ -2,7 +2,9 @@
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { TextDecoder } from 'node:util';
 import zlib from 'node:zlib';
+import qr8BitByte from '../src/core/qr-8bit-byte.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..');
@@ -102,6 +104,8 @@ const cases = [
   ],
   ['中文内容测试：你好世界！', { typeNumber: 4, errorCorrectLevel: 'H', size: 500 }, 500],
   ['emoji ☃ and symbols ★☆', { typeNumber: 4, errorCorrectLevel: 'L', size: 200 }, 200],
+  ['hi \u{1F600}!', { size: 300 }, 300],
+  ['\u0080\u0800\u{10000}\u{1F600}', { size: 300 }, 300],
   // 长文本触发 typeNumber 自动升级
   ['L'.repeat(500), { typeNumber: 4, errorCorrectLevel: 'M', size: 500 }, 500],
   [
@@ -171,6 +175,54 @@ if (
   console.log('FAIL  colorLight background  普通背景色调色板或透明度错误');
 } else {
   console.log('PASS  colorLight background  保留 RGB 调色板且保持不透明');
+}
+
+const utf8Cases = [
+  ['ASCII', 'hello 123', false, 'hello 123'],
+  ['BMP (cafe)', 'caf\u00e9', true, 'caf\u00e9'],
+  ['Emoji (U+1F600)', '\u{1F600}', true, '\u{1F600}'],
+  ['Mixed (hi U+1F600)', 'hi \u{1F600}!', true, 'hi \u{1F600}!'],
+  ['Boundary U+0080', '\u0080', true, '\u0080'],
+  ['Boundary U+07FF', '\u07ff', true, '\u07ff'],
+  ['Boundary U+0800', '\u0800', true, '\u0800'],
+  ['Boundary U+FFFF', '\uffff', true, '\uffff'],
+  ['Boundary U+10000', '\u{10000}', true, '\u{10000}'],
+  ['Boundary U+10FFFF', '\u{10FFFF}', true, '\u{10FFFF}'],
+  ['Lone high surrogate', '\ud83d', true, '\ufffd'],
+  ['Lone high + ASCII', '\ud83dA', true, '\ufffdA'],
+  ['Lone low surrogate', '\ude00', true, '\ufffd']
+];
+
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
+for (const [label, input, expectBom, expectedText] of utf8Cases) {
+  const byteData = qr8BitByte(input);
+  const actual = [];
+  byteData.write({
+    put(num, len) {
+      if (len !== 8) throw new Error(`unexpected bit length: ${len}`);
+      actual.push(num);
+    }
+  });
+  const actualBuf = Buffer.from(actual);
+  const expectedBuf = expectBom
+    ? Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(expectedText, 'utf8')])
+    : Buffer.from(expectedText, 'utf8');
+  let decoded;
+  try {
+    decoded = utf8Decoder.decode(actualBuf).replace(/^\uFEFF/, '');
+  } catch (e) {
+    failed += 1;
+    console.log(`FAIL  UTF-8 ${label}  非法 UTF-8 字节序列: ${actualBuf.toString('hex')} (${e.message})`);
+    continue;
+  }
+  if (!actualBuf.equals(expectedBuf) || byteData.getLength() !== expectedBuf.length || decoded !== expectedText) {
+    failed += 1;
+    console.log(
+      `FAIL  UTF-8 ${label}  got ${actualBuf.toString('hex')}, expected ${expectedBuf.toString('hex')}`
+    );
+  } else {
+    console.log(`PASS  UTF-8 ${label}  (${actualBuf.toString('hex')})`);
+  }
 }
 
 if (failed > 0) {

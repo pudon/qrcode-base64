@@ -9,36 +9,54 @@ var qr8BitByte = function (data) {
   var _this = {};
 
   // Added to support UTF-8 Characters
+  var hasNonAscii = false;
   for (var i = 0, l = _data.length; i < l; i++) {
-    var byteArray = [];
     var code = _data.charCodeAt(i);
 
-    if (code > 0x10000) {
-      byteArray[0] = 0xf0 | ((code & 0x1c0000) >>> 18);
-      byteArray[1] = 0x80 | ((code & 0x3f000) >>> 12);
-      byteArray[2] = 0x80 | ((code & 0xfc0) >>> 6);
-      byteArray[3] = 0x80 | (code & 0x3f);
-    } else if (code > 0x800) {
-      byteArray[0] = 0xe0 | ((code & 0xf000) >>> 12);
-      byteArray[1] = 0x80 | ((code & 0xfc0) >>> 6);
-      byteArray[2] = 0x80 | (code & 0x3f);
-    } else if (code > 0x80) {
-      byteArray[0] = 0xc0 | ((code & 0x7c0) >>> 6);
-      byteArray[1] = 0x80 | (code & 0x3f);
-    } else {
-      byteArray[0] = code;
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 < l) {
+        var next = _data.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          code = ((code - 0xd800) << 10) + (next - 0xdc00) + 0x10000;
+          i += 1;
+        } else {
+          code = 0xfffd;
+        }
+      } else {
+        code = 0xfffd;
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      code = 0xfffd;
     }
 
-    // Fix Unicode corruption bug
-    _parsedData.push(byteArray);
+    if (code >= 0x10000) {
+      hasNonAscii = true;
+      _parsedData.push(
+        0xf0 | ((code & 0x1c0000) >>> 18),
+        0x80 | ((code & 0x3f000) >>> 12),
+        0x80 | ((code & 0xfc0) >>> 6),
+        0x80 | (code & 0x3f)
+      );
+    } else if (code >= 0x800) {
+      hasNonAscii = true;
+      _parsedData.push(
+        0xe0 | ((code & 0xf000) >>> 12),
+        0x80 | ((code & 0xfc0) >>> 6),
+        0x80 | (code & 0x3f)
+      );
+    } else if (code >= 0x80) {
+      hasNonAscii = true;
+      _parsedData.push(
+        0xc0 | ((code & 0x7c0) >>> 6),
+        0x80 | (code & 0x3f)
+      );
+    } else {
+      _parsedData.push(code);
+    }
   }
 
-  _parsedData = Array.prototype.concat.apply([], _parsedData);
-
-  if (_parsedData.length != _data.length) {
-    _parsedData.unshift(191);
-    _parsedData.unshift(187);
-    _parsedData.unshift(239);
+  if (hasNonAscii) {
+    _parsedData.unshift(0xef, 0xbb, 0xbf);
   }
 
   var _bytes = _parsedData;
