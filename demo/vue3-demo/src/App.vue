@@ -2,6 +2,9 @@
 import { ref, computed } from 'vue';
 import { drawImg } from 'qrcode-base64';
 
+/* global __PKG_VERSION__ */
+const version = __PKG_VERSION__;
+
 const text = ref('https://github.com/pudon');
 const errorCorrectLevel = ref('M');
 const size = ref(500);
@@ -118,7 +121,10 @@ async function copy() {
 <template>
   <main class="page">
     <header class="header">
-      <h1>qrcode-base64</h1>
+      <div class="title-row">
+        <h1>qrcode-base64</h1>
+        <span class="version-tag">v{{ version }}</span>
+      </div>
       <p>base64 二维码生成 · Vue 3 示例（无 canvas 依赖，支持小程序 / Node / 浏览器）</p>
     </header>
 
@@ -228,11 +234,31 @@ async function copy() {
   padding: 40px 24px 64px;
 }
 
+.title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
 .header h1 {
-  margin: 0 0 8px;
+  margin: 0;
   font-size: 28px;
   font-weight: 600;
   letter-spacing: -0.5px;
+}
+
+.version-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--primary-soft);
+  color: var(--primary);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
 .header p {
